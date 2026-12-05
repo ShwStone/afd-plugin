@@ -69,6 +69,9 @@ class AFDConfig:
     num_ffn_ranks: int = 1
     # Whether Attention computes MoE gate outputs before sending to FFN.
     compute_gate_on_attention: bool = False
+    # Whether Hybrid Qwen3.5/3.6 colocates linear_attention (GDN) on the FFN role
+    # (1:3 selective disaggregation: Full Attn on Attention, 3x GDN + MoE on FFN).
+    selective_gdn_on_ffn: bool = False
     # Timeout, in seconds, for the AFD world process group rendezvous.
     # The right value depends on rank count, placement, and model size, so
     # it is left to the caller (deployment tooling) rather than derived here.
@@ -110,6 +113,7 @@ class AFDConfig:
             self.role,
             self.num_attention_ranks,
             self.num_ffn_ranks,
+            self.selective_gdn_on_ffn,
         ]
         extra = (
             json.dumps(self.connector_extra_config, sort_keys=True)
@@ -176,6 +180,12 @@ def _normalize_mapping(
         normalized["compute_gate_on_attention"] = _coerce_bool(
             normalized["compute_gate_on_attention"],
             field_name="compute_gate_on_attention",
+        )
+
+    if "selective_gdn_on_ffn" in normalized:
+        normalized["selective_gdn_on_ffn"] = _coerce_bool(
+            normalized["selective_gdn_on_ffn"],
+            field_name="selective_gdn_on_ffn",
         )
 
     return normalized, connector_extra_config or {}

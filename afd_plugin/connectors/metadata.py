@@ -154,6 +154,7 @@ class AFDControlPayload:
     is_graph_replaying: bool = False
     is_profile: bool = False
     quant_mode: int = 0
+    gdn_step_meta: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.dp_metadata_list = {
@@ -424,6 +425,8 @@ def encode_control_payload(payload: AFDControlPayload) -> bytes:
         "is_profile": bool(payload.is_profile),
         "quant_mode": int(payload.quant_mode),
     }
+    if payload.gdn_step_meta is not None:
+        wire_payload["gdn_step_meta"] = payload.gdn_step_meta
     return json.dumps(wire_payload, separators=(",", ":"), sort_keys=True).encode(
         "utf-8",
     )
@@ -455,6 +458,7 @@ def decode_control_payload(payload_bytes: bytes) -> AFDControlPayload:
         is_profile=bool(payload.get("is_profile", False)),
         # An older peer does not declare a mode, and its only mode is BF16.
         quant_mode=int(payload.get("quant_mode", 0)),
+        gdn_step_meta=payload.get("gdn_step_meta"),
     )
 
 

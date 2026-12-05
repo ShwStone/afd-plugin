@@ -18,7 +18,11 @@ from afd_plugin.config import (
     parse_afd_config,
     parse_optional_afd_config,
 )
-from afd_plugin.model_executor.ffn.remote import build_expert
+from afd_plugin.model_executor.ffn.remote import (
+    _current_afd_metadata,
+    _send_attention_output,
+    build_expert,
+)
 from afd_plugin.model_executor.models._weight_utils import (
     ATTENTION_ROLE,
     BOTH_ROLES,
@@ -55,22 +59,29 @@ def _checkpoint_weight_roles(
     name: str,
     *,
     routes_on_attention: bool = False,
+    selective_gdn_on_ffn: bool = False,
 ) -> frozenset[str]:
-    """Classify one native Qwen3.5/3.6 checkpoint path by AFD owner.
-
-    With ``routes_on_attention`` the gate and gated shared expert go to both
-    roles: Attention runs them; FFN's native block needs them but never runs them.
-    """
+    """Classify one native Qwen3.5/3.6 checkpoint path by AFD owner."""
     parts = name.split(".")
     if "visual" in parts or "mtp" in parts:
         return _NO_ROLES
 
     layer_path = layer_weight_path(name)
     if layer_path is None:
-        # Embeddings, final norm, and lm_head are required only by Attention.
         return ATTENTION_ROLE
 
     _layer_idx, stage, remainder = layer_path
+    if selective_gdn_on_ffn:
+        if stage == "self_attn":
+            return ATTENTION_ROLE
+        if stage == "linear_attn":
+            return FFN_ROLE
+        if stage != "mlp":
+            return FFN_ROLE
+        if remainder and remainder[0] in ("gate", "shared_expert", "shared_expert_gate", "experts"):
+            return FFN_ROLE
+        raise RuntimeError(f"unclassified Qwen MoE checkpoint weight: {name}")
+
     if stage in ("linear_attn", "self_attn"):
         return ATTENTION_ROLE
     if stage != "mlp":
@@ -223,11 +234,58 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
         # ### PATCH START: record the role that owns this decoder's modules.
         self.afd_config = afd_config
         self.afd_role = afd_config.role
+        self.selective_gdn_on_ffn = bool(
+            getattr(afd_config, "selective_gdn_on_ffn", False)
+        )
         self.uses_remote_experts = True
         # ### PATCH END
 
         # ### PATCH START: construct only the active execution stage.
-        if self.afd_role == "attention":
+        if self.selective_gdn_on_ffn:
+            if self.afd_role == "attention":
+                if self.layer_type == "linear_attention":
+                    self.linear_attn = MissingAttentionStage()
+                elif self.layer_type == "full_attention":
+                    self.self_attn = native.Qwen3NextAttention(
+                        config,
+                        model_config=model_config,
+                        cache_config=cache_config,
+                        quant_config=quant_config,
+                        prefix=f"{prefix}.self_attn",
+                        reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                        mrope_positions_factor=native.mrope_positions_factor(vllm_config),
+                    )
+                else:
+                    raise ValueError(f"Invalid layer_type {self.layer_type}")
+                self.mlp = native.PPMissingLayer()
+                self.input_layernorm = native.PPMissingLayer()
+                self.post_attention_layernorm = native.PPMissingLayer()
+            else:
+                if self.layer_type == "linear_attention":
+                    self.linear_attn = native.QwenGatedDeltaNetAttention(
+                        config=config,
+                        vllm_config=vllm_config,
+                        prefix=f"{prefix}.linear_attn",
+                        gqa_interleaved_layout=False,
+                        reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                    )
+                elif self.layer_type == "full_attention":
+                    self.self_attn = MissingAttentionStage()
+                else:
+                    raise ValueError(f"Invalid layer_type {self.layer_type}")
+                self.mlp = native.Qwen3NextSparseMoeBlock(
+                    vllm_config=vllm_config,
+                    prefix=f"{prefix}.mlp",
+                )
+                self.input_layernorm = native.Qwen3_5RMSNorm(
+                    config.hidden_size,
+                    eps=config.rms_norm_eps,
+                )
+                self.post_attention_layernorm = native.Qwen3_5RMSNorm(
+                    config.hidden_size,
+                    eps=config.rms_norm_eps,
+                )
+        elif self.afd_role == "attention":
             if self.layer_type == "linear_attention":
                 self.linear_attn = native.QwenGatedDeltaNetAttention(
                     config=config,
@@ -292,11 +350,48 @@ class AFDQwen3_5DecoderLayer(native.Qwen3_5DecoderLayer):  # noqa: N801
             raise RuntimeError("native Qwen MoE is owned by the FFN role")
         if not isinstance(self.mlp, native.Qwen3NextSparseMoeBlock):
             raise RuntimeError("FFN role does not own native Qwen MoE")
-        # v0.34 runner contract: a held gate routes internally, consuming no
-        # transported router logits.
         if self.mlp.experts.gate is None:
             raise RuntimeError("FFN native runner must use its local router")
         return self.mlp(hidden_states)
+
+    def run_local_gdn_and_moe(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Execute a complete GDN linear-attention + MoE layer locally on FFN."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        hidden_states = self.linear_attn(hidden_states=hidden_states)
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states = self.mlp(hidden_states)
+        return hidden_states, residual
+
+    def run_full_pre_norm(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply input_layernorm before sending a Full-Attention layer input to Attention."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        return hidden_states, residual
+
+    def run_full_post_and_moe(
+        self,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply post_attention_layernorm and MoE after receiving Full-Attention output."""
+        hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        hidden_states = self.mlp(hidden_states)
+        return hidden_states, residual
 
 
 @native.support_torch_compile(
@@ -383,6 +478,62 @@ class AFDQwen3_5Model(AFDRoutedExpertsModelHooks, native.Qwen3_5Model):  # noqa:
             self.norm = native.PPMissingLayer()
         # ### PATCH END
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self.selective_gdn_on_ffn = bool(
+            getattr(afd_config, "selective_gdn_on_ffn", False)
+        )
+        self._full_attn_layer_indices: tuple[int, ...] = tuple(
+            idx
+            for idx in range(self.start_layer, self.end_layer)
+            if config.layer_types[idx] == "full_attention"
+        )
+
+    def _selective_exchange(
+        self,
+        tensor: torch.Tensor,
+        *,
+        layer_idx: int,
+    ) -> torch.Tensor:
+        afd_metadata = _current_afd_metadata()
+        stage_idx = _send_attention_output(
+            afd_metadata,
+            tensor,
+            layer_idx=layer_idx,
+        )
+        return afd_metadata.connector.recv_ffn_output(
+            ref_tensor=tensor,
+            ubatch_idx=stage_idx,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> Any:
+        if not self.selective_gdn_on_ffn:
+            return super().forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+            )
+        if inputs_embeds is not None:
+            hidden_states = inputs_embeds
+        else:
+            hidden_states = self.embed_input_ids(input_ids)
+        # Exchange 0: Send embed to FFN (runs leading GDN+MoE layers + first Full input_layernorm),
+        # receive normalized input for first Full Attention layer (or final hidden if none).
+        hidden_states = self._selective_exchange(hidden_states, layer_idx=0)
+        for layer_idx in self._full_attn_layer_indices:
+            layer = self.layers[layer_idx]
+            attn_out = layer.self_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
+            hidden_states = self._selective_exchange(attn_out, layer_idx=layer_idx)
+        hidden_states = self.norm(hidden_states)
+        return hidden_states
 
     def get_experts_layer_indices(self) -> tuple[int, ...]:
         return tuple(range(self.start_layer, self.end_layer))
@@ -455,6 +606,24 @@ class AFDQwen3_5MoeForCausalLM(  # noqa: N801
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters()
+
+    def set_moe_parameters(self):
+        if (
+            getattr(self.afd_config, "selective_gdn_on_ffn", False)
+            and self.afd_config.role == "attention"
+        ):
+            self.moe_layers = []
+            self.num_moe_layers = 0
+            self.num_expert_groups = 1
+            self.num_shared_experts = 0
+            n_exp = int(self.config.num_experts)
+            self.num_logical_experts = n_exp
+            self.num_physical_experts = n_exp
+            self.num_local_physical_experts = n_exp
+            self.num_routed_experts = n_exp
+            self.num_redundant_experts = 0
+            return
+        super().set_moe_parameters()
 
 
 class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
@@ -541,6 +710,24 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
         )
         self.set_moe_parameters()
 
+    def set_moe_parameters(self):
+        if (
+            getattr(self.afd_config, "selective_gdn_on_ffn", False)
+            and self.afd_role == "attention"
+        ):
+            self.moe_layers = []
+            self.num_moe_layers = 0
+            self.num_expert_groups = 1
+            self.num_shared_experts = 0
+            n_exp = int(self.config.text_config.num_experts)
+            self.num_logical_experts = n_exp
+            self.num_physical_experts = n_exp
+            self.num_local_physical_experts = n_exp
+            self.num_routed_experts = n_exp
+            self.num_redundant_experts = 0
+            return
+        super().set_moe_parameters()
+
     def afd_inner_model(self) -> AFDModelHooks:
         return self.language_model.afd_inner_model()
 
@@ -556,6 +743,9 @@ class AFDQwen3_5MoeForConditionalGeneration(  # noqa: N801
                 classify=partial(
                     _checkpoint_weight_roles,
                     routes_on_attention=_routes_on_attention(self.afd_config),
+                    selective_gdn_on_ffn=bool(
+                        getattr(self.afd_config, "selective_gdn_on_ffn", False)
+                    ),
                 ),
             ),
         )

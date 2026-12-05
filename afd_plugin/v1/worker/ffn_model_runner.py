@@ -95,6 +95,8 @@ class GPUFFNModelRunner:
         )
         self._cuda_graphs: dict[tuple, dict[str, Any]] = {}
         self._graph_memory_pool: Any | None = None
+        self._gdn_layer_prefixes: list[str] = []
+        self._gdn_decode_state_indices: torch.Tensor | None = None
         self.prof = create_afd_gpu_profiler("ffn")
 
     @staticmethod
@@ -106,6 +108,11 @@ class GPUFFNModelRunner:
 
     def initialize_afd_connector(self) -> None:
         self.connector.init_afd_connector()
+
+    def _is_selective_gdn_on_ffn(self) -> bool:
+        return bool(
+            getattr(getattr(self, "afd_config", None), "selective_gdn_on_ffn", False)
+        )
 
     def load_model(self, *, load_dummy_weights: bool = False, **kwargs: Any) -> None:
         """Load the vLLM model."""
@@ -123,6 +130,8 @@ class GPUFFNModelRunner:
                     model_config=self.model_config,
                 )
         self.model_memory_usage = profiler.consumed_memory
+        if self._is_selective_gdn_on_ffn():
+            self._init_selective_gdn_caches()
 
     def profile_run(self) -> None:
         pass
@@ -155,7 +164,162 @@ class GPUFFNModelRunner:
         return {}
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        if not self._is_selective_gdn_on_ffn():
+            return None
+        self._init_selective_gdn_caches()
         return None
+
+    def _init_selective_gdn_caches(self) -> None:
+        """Allocate compact Mamba/GDN state caches on the FFN GPU for 1:3 AFD."""
+        if self._gdn_decode_state_indices is not None:
+            return
+        assert self.model is not None
+        max_seqs = int(self.vllm_config.scheduler_config.max_num_seqs)
+        max_cg = max(64, int(self.vllm_config.compilation_config.max_cudagraph_capture_size or 64))
+        # Slot 0 unused; 1..max_seqs for active requests; max_seqs+1..max_seqs+max_cg for CG padding scratch.
+        num_slots = max_seqs + max_cg + 8
+        inner = self.model.afd_inner_model()
+        self._gdn_layer_prefixes = []
+        for layer in inner.layers:
+            if getattr(layer, "layer_type", None) == "linear_attention":
+                gdn = layer.linear_attn
+                shapes = tuple(gdn.get_state_shape())
+                dtypes = tuple(gdn.get_state_dtype())
+                states = tuple(
+                    torch.zeros((num_slots, *sh), dtype=dt, device=self.device)
+                    for sh, dt in zip(shapes, dtypes, strict=True)
+                )
+                gdn.kv_cache = states
+                self._gdn_layer_prefixes.append(gdn.prefix)
+        self._gdn_decode_state_indices = torch.zeros(
+            max_cg,
+            dtype=torch.int32,
+            device=self.device,
+        )
+
+    def _build_selective_gdn_attn_metadata(
+        self,
+        gdn_step_meta: dict[str, Any] | None,
+        num_tokens: int,
+        *,
+        is_graph_capturing: bool,
+        is_warmup: bool,
+    ) -> dict[str, Any]:
+        from vllm.v1.attention.backends.utils import (
+            compute_causal_conv1d_metadata,
+        )
+        from vllm.third_party.flash_linear_attention.ops.index import (
+            prepare_chunk_indices,
+            prepare_chunk_offsets,
+        )
+        from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+        if self._gdn_decode_state_indices is None:
+            self._init_selective_gdn_caches()
+        assert self._gdn_decode_state_indices is not None
+        max_seqs = int(self.vllm_config.scheduler_config.max_num_seqs)
+        pad_base = max_seqs + 1
+        meta_in = gdn_step_meta or {
+            "mode": "decode" if (is_graph_capturing or is_warmup) else "eager",
+            "state_indices": [pad_base + k for k in range(num_tokens)] if (is_graph_capturing or is_warmup) else [pad_base],
+            "query_lens": [num_tokens],
+            "has_initial_state": [False],
+            "is_prefilling": [True],
+            "num_actual_tokens": num_tokens,
+        }
+        mode = meta_in.get("mode", "eager")
+        if mode == "decode" or is_graph_capturing or is_warmup:
+            if not is_graph_capturing:
+                slots = meta_in["state_indices"][:num_tokens]
+                if len(slots) < num_tokens:
+                    slots = list(slots) + [pad_base + k for k in range(num_tokens - len(slots))]
+                slots_cpu = torch.tensor(slots, dtype=torch.int32)
+                self._gdn_decode_state_indices[:num_tokens].copy_(slots_cpu, non_blocking=False)
+            gdn_meta = GDNAttentionMetadata(
+                num_prefills=0,
+                num_prefill_tokens=0,
+                num_decodes=num_tokens,
+                num_decode_tokens=num_tokens,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=num_tokens,
+                non_spec_state_indices_tensor=self._gdn_decode_state_indices[:num_tokens],
+            )
+        else:
+            slots = meta_in["state_indices"]
+            qlens = meta_in["query_lens"]
+            has_init = meta_in["has_initial_state"]
+            is_pref = meta_in["is_prefilling"]
+            num_actual = int(meta_in["num_actual_tokens"])
+            # Count contiguous leading pure-decode rows (qlen==1, has_initial_state, not first-chunk prefill)
+            num_decodes = 0
+            for q, hi, ip in zip(qlens, has_init, is_pref, strict=True):
+                if q == 1 and hi and (not ip):
+                    num_decodes += 1
+                else:
+                    break
+            num_reqs = len(qlens)
+            num_prefills = num_reqs - num_decodes
+            num_decode_tokens = num_decodes
+            num_prefill_tokens = num_actual - num_decode_tokens
+
+            qsl_list = [0]
+            acc = 0
+            for q in qlens:
+                acc += int(q)
+                qsl_list.append(acc)
+            qsl_cpu = torch.tensor(qsl_list, dtype=torch.int32)
+            qsl_gpu = qsl_cpu.to(self.device)
+            state_idx_gpu = torch.tensor(slots, dtype=torch.int32, device=self.device)
+
+            chunk_indices = None
+            chunk_offsets = None
+            prefill_qsl = None
+            prefill_state_idx = None
+            prefill_has_init = None
+            has_init_gpu = None
+            nums_dict = None
+            batch_ptr = None
+            token_chunk_offset_ptr = None
+            if num_prefills > 0:
+                if num_decodes > 0:
+                    prefill_qsl = qsl_gpu[num_decodes:] - num_decode_tokens
+                    prefill_qsl_cpu = qsl_cpu[num_decodes:] - num_decode_tokens
+                    prefill_state_idx = state_idx_gpu[num_decodes:]
+                else:
+                    prefill_qsl = qsl_gpu
+                    prefill_qsl_cpu = qsl_cpu
+                    prefill_state_idx = state_idx_gpu
+                chunk_indices = prepare_chunk_indices(prefill_qsl_cpu, FLA_CHUNK_SIZE).to(self.device)
+                chunk_offsets = prepare_chunk_offsets(prefill_qsl_cpu, FLA_CHUNK_SIZE).to(self.device)
+                has_init_gpu = torch.tensor(has_init, dtype=torch.bool, device=self.device)
+                prefill_has_init = has_init_gpu[num_decodes:] if num_decodes > 0 else has_init_gpu
+                nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
+                    qsl_cpu,
+                    device=self.device,
+                )
+            gdn_meta = GDNAttentionMetadata(
+                num_prefills=num_prefills,
+                num_prefill_tokens=num_prefill_tokens,
+                num_decodes=num_decodes,
+                num_decode_tokens=num_decode_tokens,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=num_actual,
+                has_initial_state=has_init_gpu,
+                non_spec_query_start_loc=qsl_gpu,
+                non_spec_state_indices_tensor=state_idx_gpu,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                prefill_query_start_loc=prefill_qsl,
+                prefill_state_indices=prefill_state_idx,
+                prefill_has_initial_state=prefill_has_init,
+                nums_dict=nums_dict,
+                batch_ptr=batch_ptr,
+                token_chunk_offset_ptr=token_chunk_offset_ptr,
+            )
+        return {prefix: gdn_meta for prefix in self._gdn_layer_prefixes}
 
     def execute_connector_driven_step(
         self, *, cancel_requested: Callable[[], bool]
@@ -197,12 +361,14 @@ class GPUFFNModelRunner:
         is_attn_graph_capturing = payload.is_graph_capturing
         is_warmup = payload.is_warmup
         is_graph_replaying = payload.is_graph_replaying
+        gdn_step_meta = payload.gdn_step_meta
 
         if self.use_cuda_graph and (is_warmup or is_attn_graph_capturing):
             self.capture_model(
                 dp_metadata_list=dp_metadata_list,
                 is_warmup=is_warmup,
                 is_attn_graph_capturing=is_attn_graph_capturing,
+                gdn_step_meta=gdn_step_meta,
             )
         else:
             self.execute_model(
@@ -210,6 +376,7 @@ class GPUFFNModelRunner:
                 is_graph_capturing=is_attn_graph_capturing,
                 is_warmup=is_warmup,
                 is_graph_replaying=is_graph_replaying,
+                gdn_step_meta=gdn_step_meta,
             )
 
         if self.device.type == "cuda":
@@ -225,6 +392,7 @@ class GPUFFNModelRunner:
         is_graph_capturing: bool = False,
         is_warmup: bool = False,
         is_graph_replaying: bool = False,
+        gdn_step_meta: dict[str, Any] | None = None,
     ) -> None:
         step_afd_gpu_profiler(self.prof)
         if dp_metadata_list is None:
@@ -239,17 +407,29 @@ class GPUFFNModelRunner:
             graph_exists=cuda_graph_info is not None,
         )
         if run_mode is AFDGraphRunMode.REPLAY:
+            if (
+                self._is_selective_gdn_on_ffn()
+                and gdn_step_meta is not None
+                and self._gdn_decode_state_indices is not None
+            ):
+                slots = gdn_step_meta["state_indices"]
+                n = len(slots)
+                self._gdn_decode_state_indices[:n].copy_(
+                    torch.tensor(slots, dtype=torch.int32),
+                    non_blocking=False,
+                )
             self._cuda_graphs[graph_key]["graph"].replay()
             return None
 
-        # An eager fallback for a step Attention replays keeps the replay flag,
-        # so the connector plans the step the way Attention does (graph mode,
-        # no host sync).
+        extra_kwargs: dict[str, Any] = (
+            {"gdn_step_meta": gdn_step_meta} if self._is_selective_gdn_on_ffn() else {}
+        )
         self._ffn_forward(
             dp_metadata_list=dp_metadata_list,
             is_graph_capturing=is_graph_capturing,
             is_warmup=is_warmup,
             is_graph_replaying=is_graph_replaying,
+            **extra_kwargs,
         )
         return None
 
@@ -261,6 +441,7 @@ class GPUFFNModelRunner:
         is_warmup: bool = False,
         is_graph_replaying: bool = False,
         update_connector_state: bool = True,
+        gdn_step_meta: dict[str, Any] | None = None,
     ) -> torch.Tensor | None:
         if update_connector_state:
             self._update_connector_state(
@@ -268,6 +449,13 @@ class GPUFFNModelRunner:
                 is_graph_capturing=is_graph_capturing,
                 is_warmup=is_warmup,
                 is_graph_replaying=is_graph_replaying,
+            )
+        if self._is_selective_gdn_on_ffn():
+            return self._ffn_forward_selective(
+                dp_metadata_list=dp_metadata_list,
+                is_graph_capturing=is_graph_capturing,
+                is_warmup=is_warmup,
+                gdn_step_meta=gdn_step_meta,
             )
 
         model = self.get_model()
@@ -342,6 +530,70 @@ class GPUFFNModelRunner:
                     self.connector.send_ffn_output(rank_ffn_output, context)
         return rank_ffn_output
 
+    def _ffn_forward_selective(
+        self,
+        *,
+        dp_metadata_list: dict[int, DPMetadata | AFDDPMetadata],
+        is_graph_capturing: bool = False,
+        is_warmup: bool = False,
+        gdn_step_meta: dict[str, Any] | None = None,
+    ) -> torch.Tensor | None:
+        """1:3 selective hybrid FFN forward: run 3x GDN + all MoE locally, exchange only at Full Attention layers."""
+        model = self.get_model()
+        inner = model.afd_inner_model()
+        stage_idx = 0
+        ffn_dp_meta = self._make_ffn_dp_metadata(dp_metadata_list[stage_idx])
+        num_tokens = int(dp_metadata_list[stage_idx].num_tokens_across_dp_cpu[0].item())
+        gdn_attn_meta = self._build_selective_gdn_attn_metadata(
+            gdn_step_meta,
+            num_tokens,
+            is_graph_capturing=is_graph_capturing,
+            is_warmup=is_warmup,
+        )
+        with set_forward_context(attn_metadata=gdn_attn_meta, vllm_config=self.vllm_config):
+            forward_context = get_forward_context()
+            forward_context.dp_metadata = ffn_dp_meta
+            # Exchange 0: Receive initial embeddings from Attention GPU.
+            payload = self.connector.recv_attn_output(ubatch_idx=stage_idx)
+            # Clone so residual stream never aliases connector's static recv buffer during CUDA Graph.
+            hidden_states = payload.hidden_states.clone()
+            residual: torch.Tensor | None = None
+            ctx = payload.context
+            forward_context.additional_kwargs["afd_metadata"] = ctx.metadata
+
+            for layer_idx in range(inner.start_layer, inner.end_layer):
+                layer = inner.layers[layer_idx]
+                ctx.metadata.layer_idx = layer_idx
+                ctx.metadata.stage_idx = stage_idx
+                _set_moe_layer_index(forward_context, layer_idx)
+                if layer.layer_type == "linear_attention":
+                    hidden_states, residual = layer.run_local_gdn_and_moe(
+                        hidden_states,
+                        residual,
+                    )
+                else:
+                    # Full-Attention boundary: pre-norm on FFN, send to Attention, receive attn_out, run post-norm + MoE.
+                    normed_h, saved_residual = layer.run_full_pre_norm(
+                        hidden_states,
+                        residual,
+                    )
+                    self.connector.send_ffn_output(normed_h, ctx)
+                    payload = self.connector.recv_attn_output(ubatch_idx=stage_idx)
+                    ctx = payload.context
+                    ctx.metadata.layer_idx = layer_idx
+                    ctx.metadata.stage_idx = stage_idx
+                    forward_context.additional_kwargs["afd_metadata"] = ctx.metadata
+                    _set_moe_layer_index(forward_context, layer_idx)
+                    hidden_states, residual = layer.run_full_post_and_moe(
+                        payload.hidden_states,
+                        saved_residual,
+                    )
+
+            # Final residual fold before returning to Attention GPU's final norm + lm_head.
+            final_hidden = hidden_states + residual if residual is not None else hidden_states
+            self.connector.send_ffn_output(final_hidden, ctx)
+            return final_hidden
+
     def _update_connector_state(
         self,
         dp_metadata_list: dict[int, DPMetadata | AFDDPMetadata],
@@ -411,6 +663,7 @@ class GPUFFNModelRunner:
         cudagraph_runtime_mode: CUDAGraphMode,
         dp_metadata_list: dict[int, DPMetadata | AFDDPMetadata],
         is_attn_graph_capturing: bool,
+        gdn_step_meta: dict[str, Any] | None = None,
     ) -> None:
         mode_name = getattr(cudagraph_runtime_mode, "name", str(cudagraph_runtime_mode))
         if mode_name.endswith(".FULL"):
@@ -431,11 +684,23 @@ class GPUFFNModelRunner:
                     is_graph_capturing=is_attn_graph_capturing,
                 ),
             )
+            if self._is_selective_gdn_on_ffn() and self._gdn_decode_state_indices is not None:
+                # Populate static decode slot buffer BEFORE entering CUDA graph capture (no H2D copy inside capture!).
+                num_tok = int(dp_metadata_list[0].num_tokens_across_dp_cpu[0].item())
+                pad_base = int(self.vllm_config.scheduler_config.max_num_seqs) + 1
+                slots = (gdn_step_meta["state_indices"][:num_tok] if gdn_step_meta else [pad_base + k for k in range(num_tok)])
+                self._gdn_decode_state_indices[:num_tok].copy_(torch.tensor(slots, dtype=torch.int32), non_blocking=False)
+            extra_kwargs: dict[str, Any] = (
+                {"gdn_step_meta": gdn_step_meta}
+                if self._is_selective_gdn_on_ffn()
+                else {}
+            )
             with torch.cuda.graph(cudagraph, pool=self._graph_memory_pool):
                 output = self._ffn_forward(
                     dp_metadata_list=dp_metadata_list,
                     is_graph_capturing=is_attn_graph_capturing,
                     update_connector_state=False,
+                    **extra_kwargs,
                 )
             self._cuda_graphs[graph_key] = {
                 "graph": cudagraph,
@@ -443,9 +708,15 @@ class GPUFFNModelRunner:
                 "output": output,
             }
         else:
+            extra_kwargs = (
+                {"gdn_step_meta": gdn_step_meta}
+                if self._is_selective_gdn_on_ffn()
+                else {}
+            )
             self._ffn_forward(
                 dp_metadata_list=dp_metadata_list,
                 is_graph_capturing=is_attn_graph_capturing,
+                **extra_kwargs,
             )
 
     def capture_model(
@@ -453,6 +724,7 @@ class GPUFFNModelRunner:
         dp_metadata_list: dict[int, DPMetadata | AFDDPMetadata] | None = None,
         is_warmup: bool = False,
         is_attn_graph_capturing: bool = True,
+        gdn_step_meta: dict[str, Any] | None = None,
     ) -> int:
         if not self.use_cuda_graph:
             return 0
@@ -474,17 +746,24 @@ class GPUFFNModelRunner:
                         is_warmup=True,
                     ),
                 )
+                extra_kwargs: dict[str, Any] = (
+                    {"gdn_step_meta": gdn_step_meta}
+                    if self._is_selective_gdn_on_ffn()
+                    else {}
+                )
                 self._ffn_forward(
                     dp_metadata_list=dp_metadata_list,
                     is_graph_capturing=False,
                     is_warmup=True,
                     update_connector_state=False,
+                    **extra_kwargs,
                 )
             else:
                 self._dummy_run(
                     cudagraph_runtime_mode=CUDAGraphMode.FULL,
                     dp_metadata_list=dp_metadata_list,
                     is_attn_graph_capturing=is_attn_graph_capturing,
+                    gdn_step_meta=gdn_step_meta,
                 )
 
         end_free_gpu_memory = torch.cuda.mem_get_info()[0]

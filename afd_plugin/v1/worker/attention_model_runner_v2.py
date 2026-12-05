@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -362,13 +362,26 @@ def _use_afd_execution_context(
     previous_is_warmup = runner._is_warmup
     previous_is_graph_capturing = runner._afd_is_graph_capturing
     previous_is_graph_replaying = getattr(runner, "_afd_is_graph_replaying", False)
+    previous_gdn_meta = getattr(runner, "_afd_pending_gdn_meta", None)
     runner._afd_is_graph_replaying = False
+    runner._afd_pending_gdn_meta = None
 
     replay_scope = (
         _use_afd_fullgraph_replay_hook(runner, real_tokens)
         if use_fullgraph_replay_hook
         else nullcontext()
     )
+    # For 1:3 selective GDN-on-FFN, capture InputBatch right when native MRV2 prepares inputs.
+    hook_prepare = bool(
+        getattr(getattr(runner, "afd_config", None), "selective_gdn_on_ffn", False)
+    )
+    orig_prepare_inputs = runner.prepare_inputs if hook_prepare else None
+    if hook_prepare:
+        def _wrapped_prepare_inputs(*args, **kwargs):
+            ib = orig_prepare_inputs(*args, **kwargs)
+            runner._record_gdn_input_batch(ib)
+            return ib
+        runner.prepare_inputs = _wrapped_prepare_inputs  # type: ignore[method-assign]
     try:
         with (
             use_gpu_mrv2_dbo_dispatch(),
@@ -380,11 +393,14 @@ def _use_afd_execution_context(
         ):
             yield
     finally:
+        if hook_prepare:
+            runner.prepare_inputs = orig_prepare_inputs  # type: ignore[method-assign]
         runner._afd_pending_metadata = previous_metadata
         runner._afd_suppress_metadata_send = previous_suppress_send
         runner._is_warmup = previous_is_warmup
         runner._afd_is_graph_capturing = previous_is_graph_capturing
         runner._afd_is_graph_replaying = previous_is_graph_replaying
+        runner._afd_pending_gdn_meta = previous_gdn_meta
 
 
 class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
@@ -427,6 +443,7 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
             self._afd_is_graph_capturing = False
             self._afd_is_graph_replaying = False
             self._afd_pending_metadata: AFDForwardContextMetadata | None = None
+            self._afd_pending_gdn_meta: dict[str, Any] | None = None
             self._afd_suppress_metadata_send = False
             self._afd_transaction_counter = 0
             self.prof = create_afd_gpu_profiler("attention")
@@ -473,6 +490,65 @@ class AFDAttentionModelRunnerV2(AFDMetadataProviderMixin, GPUModelRunnerV2):
     @staticmethod
     def parse_config(vllm_config: VllmConfig) -> AFDConfig:
         return parse_afd_config(vllm_config, expected_role="attention")
+
+    def _gdn_pad_slot_base(self) -> int:
+        return int(self.vllm_config.scheduler_config.max_num_seqs) + 1
+
+    def _record_gdn_input_batch(self, ib: InputBatch) -> None:
+        num_reqs = int(ib.num_reqs)
+        real_slots = [int(x) + 1 for x in ib.idx_mapping_np[:num_reqs]]
+        query_lens = [int(x) for x in ib.num_scheduled_tokens[:num_reqs]]
+        has_init = [bool(x > 0) for x in ib.num_computed_tokens_np[:num_reqs]]
+        is_pref = [bool(x) for x in ib.is_prefilling_np[:num_reqs]]
+        self._afd_pending_gdn_meta = {
+            "mode": "eager",
+            "state_indices": real_slots,
+            "query_lens": query_lens,
+            "has_initial_state": has_init,
+            "is_prefilling": is_pref,
+            "num_actual_tokens": int(ib.num_tokens),
+        }
+
+    def _get_or_build_gdn_step_meta(
+        self,
+        dp_metadata_list: dict[int, Any],
+        *,
+        is_warmup: bool,
+        is_graph_capturing: bool,
+        is_graph_replaying: bool,
+    ) -> dict[str, Any] | None:
+        if not getattr(getattr(self, "afd_config", None), "selective_gdn_on_ffn", False):
+            return None
+        dp0 = dp_metadata_list[0]
+        num_tokens = int(dp0.num_tokens_across_dp_cpu[0].item())
+        pad_base = self._gdn_pad_slot_base()
+        if is_warmup or is_graph_capturing:
+            return {
+                "mode": "decode",
+                "state_indices": [pad_base + k for k in range(num_tokens)],
+                "num_actual_tokens": num_tokens,
+            }
+        pending = self._afd_pending_gdn_meta
+        if is_graph_replaying:
+            real_slots = list(pending["state_indices"]) if pending else []
+            pad_cnt = max(0, num_tokens - len(real_slots))
+            slots = (real_slots + [pad_base + k for k in range(pad_cnt)])[:num_tokens]
+            return {
+                "mode": "decode",
+                "state_indices": slots,
+                "num_actual_tokens": num_tokens,
+            }
+        if pending is not None:
+            return pending
+        # Startup profile_run / dummy_run (eager prefill)
+        return {
+            "mode": "eager",
+            "state_indices": [pad_base],
+            "query_lens": [num_tokens],
+            "has_initial_state": [False],
+            "is_prefilling": [True],
+            "num_actual_tokens": num_tokens,
+        }
 
     # Patch reason: native V2 load_model has no AFD connector lifecycle.
     # Patch functionality: initialize the AFD connector after native weight

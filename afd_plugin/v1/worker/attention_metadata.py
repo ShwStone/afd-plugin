@@ -105,12 +105,22 @@ class AFDMetadataProviderMixin:
         # callers compatible with runners created before this mixin existed.
         is_graph_capturing = getattr(self, "_afd_is_graph_capturing", False)
         is_graph_replaying = getattr(self, "_afd_is_graph_replaying", False)
+        gdn_step_meta = None
+        build_gdn = getattr(self, "_get_or_build_gdn_step_meta", None)
+        if callable(build_gdn):
+            gdn_step_meta = build_gdn(
+                dp_metadata_list,
+                is_warmup=is_warmup,
+                is_graph_capturing=is_graph_capturing,
+                is_graph_replaying=is_graph_replaying,
+            )
         payload = AFDControlPayload(
             dp_metadata_list=dp_metadata_list,
             is_graph_capturing=is_graph_capturing,
             is_warmup=is_warmup,
             is_graph_replaying=is_graph_replaying,
             is_profile=self._afd_is_profile,
+            gdn_step_meta=gdn_step_meta,
         )
         self.connector.control_plane.update_state_from_dp_metadata(payload)
         self.connector.control_plane.send_dp_metadata_list(payload)
